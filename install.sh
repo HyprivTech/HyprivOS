@@ -145,7 +145,7 @@ progress_bar() {
   fi
 }
 
-progress_bar 2 "Inspecting OS architecture, RAM & disk..."
+progress_bar 2 "Checking system requirements..."
 ARCH="$(uname -m)"
 AVAIL_DISK_MB="$(df -Pm / | awk 'NR==2 {print $4}')"
 if [ "${AVAIL_DISK_MB:-0}" -lt 1536 ]; then
@@ -155,17 +155,17 @@ if [ "${AVAIL_DISK_MB:-0}" -lt 1536 ]; then
   exit 1
 fi
 
-progress_bar 14 "Updating apt repositories & installing runtime packages..."
+progress_bar 14 "Preparing HyprivOS environment..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq </dev/null >>"$LOG_FILE" 2>&1 || true
-progress_bar 22 "Installing system dependencies & Nginx..."
+progress_bar 22 "Installing system packages..."
 apt-get install -y -qq \
   curl wget tar gzip unzip zip openssl sqlite3 \
   nginx certbot python3-certbot-nginx ufw quota \
   openssh-server network-manager iproute2 net-tools ca-certificates \
   xorg openbox xinit x11-xserver-utils unclutter udev dbus-x11 </dev/null >>"$LOG_FILE" 2>&1 || true
 
-progress_bar 28 "Installing kiosk browser & configuring X11/SSH access..."
+progress_bar 28 "Installing HyprivOS components..."
 mkdir -p /etc/X11 /var/lib/hyprivos-kiosk
 cat > /etc/X11/Xwrapper.config <<'XEOF'
 allowed_users=anybody
@@ -187,7 +187,7 @@ systemctl enable --now ssh.socket </dev/null >>"$LOG_FILE" 2>&1 || true
 systemctl enable --now ssh </dev/null >>"$LOG_FILE" 2>&1 || systemctl enable --now sshd </dev/null >>"$LOG_FILE" 2>&1 || true
 systemctl enable --now NetworkManager </dev/null >>"$LOG_FILE" 2>&1 || true
 
-progress_bar 32 "Configuring always-online Linux server power & SSH settings..."
+progress_bar 32 "Configuring system performance & connectivity..."
 mkdir -p /etc/NetworkManager/conf.d /etc/systemd/logind.conf.d /etc/ssh/sshd_config.d
 cat << 'NMEOF' > /etc/NetworkManager/conf.d/hypriv-always-online.conf
 [connection]
@@ -205,7 +205,7 @@ LGEOF
 systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >>"$LOG_FILE" 2>&1 || true
 systemctl reload systemd-logind >>"$LOG_FILE" 2>&1 || true
 
-progress_bar 45 "Installing Node.js LTS & PM2..."
+progress_bar 45 "Installing core services..."
 if ! command -v node >/dev/null 2>&1; then
   NS_TMP="$(mktemp)"
   if curl -fsSL https://deb.nodesource.com/setup_20.x -o "$NS_TMP" </dev/null >>"$LOG_FILE" 2>&1; then
@@ -214,12 +214,12 @@ if ! command -v node >/dev/null 2>&1; then
   rm -f "$NS_TMP"
   apt-get install -y -qq nodejs </dev/null >>"$LOG_FILE" 2>&1 || true
 fi
-progress_bar 50 "Installing PM2 process manager..."
+progress_bar 50 "Finalizing background services..."
 if command -v npm >/dev/null 2>&1 && ! command -v pm2 >/dev/null 2>&1; then
   npm install -g pm2 --silent </dev/null >>"$LOG_FILE" 2>&1 || true
 fi
 
-progress_bar 55 "Preparing HyprivOS accounts & directory layout..."
+progress_bar 55 "Setting up HyprivOS storage & user space..."
 id -u hyprivos >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin hyprivos
 mkdir -p "$INSTALL_DIR/frontend" "$DATA_DIR/users" "$DATA_DIR/backups" "$CONF_DIR" /run/hyprivos
 
@@ -232,7 +232,7 @@ elif [ -n "$SCRIPT_DIR" ] && [ -x "${SCRIPT_DIR}/target/release/HyprivOS" ] && [
   SRC_BUNDLE_DIR="$SCRIPT_DIR"
 fi
 
-progress_bar 68 "Deploying HyprivOS Rust executables & web UI assets..."
+progress_bar 68 "Downloading HyprivOS..."
 if [ -n "$SRC_BUNDLE_DIR" ]; then
   if [ -f "${SRC_BUNDLE_DIR}/target/release/HyprivOS" ]; then
     install -m 0755 "${SRC_BUNDLE_DIR}/target/release/HyprivOS" "${INSTALL_DIR}/hyprivos-core"
@@ -269,7 +269,7 @@ chown root:hyprivos /run/hyprivos
 chmod 750 /run/hyprivos
 
 stop_spinner
-progress_bar 78 "Configuring Admin Username & Password..."
+progress_bar 78 "Setting up administrator account..."
 stop_spinner
 ADMIN_USER="${HYPRIV_ADMIN_USER:-}"
 ADMIN_PASS="${HYPRIV_ADMIN_PASS:-}"
@@ -326,7 +326,7 @@ set +a
 "${INSTALL_DIR}/hyprivos-core" set-admin "$ADMIN_USER" "$ADMIN_PASS" >>"$LOG_FILE" 2>&1
 chown hyprivos:hyprivos "${DATA_DIR}/hyprivos.db"* 2>/dev/null || true
 
-progress_bar 86 "Configuring automatic display mirroring, systemd & OS Kiosk boot..."
+progress_bar 86 "Initializing HyprivOS..."
 cat > "${INSTALL_DIR}/mirror-displays.sh" <<'EOF'
 #!/usr/bin/env bash
 export DISPLAY="${DISPLAY:-:0}"
@@ -530,7 +530,7 @@ EOF
 chmod 0755 /usr/local/bin/hypriv
 ln -sf /usr/local/bin/hypriv /usr/bin/hypriv 2>/dev/null || true
 
-progress_bar 93 "Configuring IPv6 Port 80 Nginx proxy & UFW firewall rules..."
+progress_bar 93 "Applying network & security settings..."
 cat > /etc/nginx/sites-available/hyprivos.conf <<EOF
 server {
     listen [::]:${IPV6_PORT} default_server ipv6only=on;
@@ -561,7 +561,7 @@ ufw allow 443/tcp comment 'HTTPS' >>"$LOG_FILE" 2>&1 || true
 ufw allow ${IPV4_PORT}/tcp comment 'HyprivOS IPv4 Web' >>"$LOG_FILE" 2>&1 || true
 ufw --force enable </dev/null >>"$LOG_FILE" 2>&1 || true
 
-progress_bar 97 "Starting HyprivOS, SSH & auto-boot OS UI..."
+progress_bar 97 "Starting HyprivOS..."
 systemctl daemon-reload </dev/null >>"$LOG_FILE" 2>&1
 systemctl enable hyprivos-agent hyprivos </dev/null >>"$LOG_FILE" 2>&1
 systemctl enable --now ssh.socket </dev/null >>"$LOG_FILE" 2>&1 || true
