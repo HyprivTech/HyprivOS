@@ -169,7 +169,7 @@ if [ "$IS_UPDATE" -eq 0 ]; then
   apt-get install -y -qq \
     curl wget tar gzip unzip zip openssl sqlite3 \
     nginx certbot python3-certbot-nginx ufw quota \
-    openssh-server network-manager iproute2 net-tools ca-certificates \
+    openssh-server network-manager iw wireless-tools iproute2 net-tools ca-certificates \
     xorg openbox xinit x11-xserver-utils unclutter udev dbus-x11 </dev/null >>"$LOG_FILE" 2>&1 || true
 
   progress_bar 28 "Installing HyprivOS components..."
