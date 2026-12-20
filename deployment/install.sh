@@ -648,15 +648,19 @@ echo -e "  📄 Install log: ${LOG_FILE}"
 echo ""
 
 if [ "$IS_UPDATE" -eq 0 ] && [ "${HYPRIV_NO_REBOOT:-0}" != "1" ]; then
-  echo -e "  ${COLOR_YELLOW}HyprivOS OS Desktop will start automatically after reboot.${COLOR_RESET}"
+  echo -e "  ${COLOR_YELLOW}Launching HyprivOS Login Session (soft reboot — SSH stays online)...${COLOR_RESET}"
   for sec in 10 9 8 7 6 5 4 3 2 1; do
     sch="${SPIN_CHARS[$((sec % ${#SPIN_CHARS[@]}))]}"
     scol="${SPIN_COLORS[$((sec % ${#SPIN_COLORS[@]}))]}"
-    printf "\r\033[2K  \033[%sm%s\033[0m  Restarting server into HyprivOS Desktop in \033[1;33m%2ds\033[0m... (Ctrl+C to cancel)" "$scol" "$sch" "$sec"
+    printf "\r\033[2K  \033[%sm%s\033[0m  Soft rebooting to HyprivOS Login in \033[1;33m%2ds\033[0m... (Ctrl+C to skip)" "$scol" "$sch" "$sec"
     sleep 1
   done
-  printf "\r\033[2K  \033[1;32m✔\033[0m  Restarting server now...\n"
-  systemctl reboot -i --no-block </dev/null >/dev/null 2>&1 || /sbin/reboot </dev/null >/dev/null 2>&1 || true
+  printf "\r\033[2K  \033[1;32m✔\033[0m  Switching to HyprivOS Login...\n"
+  systemctl daemon-reload </dev/null >/dev/null 2>&1 || true
+  systemctl stop getty@tty1.service </dev/null >/dev/null 2>&1 || true
+  systemctl restart hyprivos-agent hyprivos </dev/null >/dev/null 2>&1 || true
+  systemctl restart hyprivos-kiosk.service </dev/null >/dev/null 2>&1 || true
+  chvt 1 </dev/null >/dev/null 2>&1 || true
 fi
 
 }
