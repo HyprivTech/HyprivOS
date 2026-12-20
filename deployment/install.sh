@@ -7,6 +7,8 @@
 
 set -euo pipefail
 
+main() {
+
 COLOR_RESET="\033[0m"
 COLOR_CYAN="\033[1;36m"
 COLOR_GREEN="\033[1;32m"
@@ -155,21 +157,21 @@ fi
 
 progress_bar 14 "Updating apt repositories & installing runtime packages..."
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq >>"$LOG_FILE" 2>&1 || true
+apt-get update -qq </dev/null >>"$LOG_FILE" 2>&1 || true
 progress_bar 22 "Installing system dependencies & Nginx..."
 apt-get install -y -qq \
   curl wget tar gzip unzip zip openssl sqlite3 \
   nginx certbot python3-certbot-nginx ufw quota \
   openssh-server network-manager iproute2 net-tools ca-certificates \
-  xorg openbox xinit x11-xserver-utils unclutter udev dbus-x11 >>"$LOG_FILE" 2>&1 || true
+  xorg openbox xinit x11-xserver-utils unclutter udev dbus-x11 </dev/null >>"$LOG_FILE" 2>&1 || true
 
 progress_bar 28 "Checking headless/kiosk browser runtime..."
 if ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1; then
-  apt-get install -y -qq chromium >>"$LOG_FILE" 2>&1 || apt-get install -y -qq chromium-browser >>"$LOG_FILE" 2>&1 || snap install chromium >>"$LOG_FILE" 2>&1 || true
+  apt-get install -y -qq chromium </dev/null >>"$LOG_FILE" 2>&1 || apt-get install -y -qq chromium-browser </dev/null >>"$LOG_FILE" 2>&1 || snap install chromium </dev/null >>"$LOG_FILE" 2>&1 || true
 fi
 
-systemctl enable --now ssh >>"$LOG_FILE" 2>&1 || systemctl enable --now sshd >>"$LOG_FILE" 2>&1 || true
-systemctl enable --now NetworkManager >>"$LOG_FILE" 2>&1 || true
+systemctl enable --now ssh </dev/null >>"$LOG_FILE" 2>&1 || systemctl enable --now sshd </dev/null >>"$LOG_FILE" 2>&1 || true
+systemctl enable --now NetworkManager </dev/null >>"$LOG_FILE" 2>&1 || true
 
 progress_bar 32 "Configuring always-online Linux server power & SSH settings..."
 mkdir -p /etc/NetworkManager/conf.d /etc/systemd/logind.conf.d /etc/ssh/sshd_config.d
@@ -191,12 +193,16 @@ systemctl reload systemd-logind >>"$LOG_FILE" 2>&1 || true
 
 progress_bar 45 "Installing Node.js LTS & PM2..."
 if ! command -v node >/dev/null 2>&1; then
-  curl -fsSL https://deb.nodesource.com/setup_20.x 2>>"$LOG_FILE" | bash - >>"$LOG_FILE" 2>&1 || true
-  apt-get install -y -qq nodejs >>"$LOG_FILE" 2>&1 || true
+  NS_TMP="$(mktemp)"
+  if curl -fsSL https://deb.nodesource.com/setup_20.x -o "$NS_TMP" </dev/null >>"$LOG_FILE" 2>&1; then
+    bash "$NS_TMP" </dev/null >>"$LOG_FILE" 2>&1 || true
+  fi
+  rm -f "$NS_TMP"
+  apt-get install -y -qq nodejs </dev/null >>"$LOG_FILE" 2>&1 || true
 fi
 progress_bar 50 "Installing PM2 process manager..."
 if command -v npm >/dev/null 2>&1 && ! command -v pm2 >/dev/null 2>&1; then
-  npm install -g pm2 --silent >>"$LOG_FILE" 2>&1 || true
+  npm install -g pm2 --silent </dev/null >>"$LOG_FILE" 2>&1 || true
 fi
 
 progress_bar 55 "Preparing HyprivOS accounts & directory layout..."
@@ -534,7 +540,7 @@ ufw allow 22/tcp comment 'SSH' >>"$LOG_FILE" 2>&1 || true
 ufw allow ${IPV6_PORT}/tcp comment 'HyprivOS IPv6 Web' >>"$LOG_FILE" 2>&1 || true
 ufw allow 443/tcp comment 'HTTPS' >>"$LOG_FILE" 2>&1 || true
 ufw allow ${IPV4_PORT}/tcp comment 'HyprivOS IPv4 Web' >>"$LOG_FILE" 2>&1 || true
-ufw --force enable >>"$LOG_FILE" 2>&1 || true
+ufw --force enable </dev/null >>"$LOG_FILE" 2>&1 || true
 
 progress_bar 97 "Starting HyprivOS services..."
 systemctl daemon-reload >>"$LOG_FILE" 2>&1
@@ -579,3 +585,7 @@ echo -e "    ${COLOR_CYAN}sudo hypriv uninstall${COLOR_RESET}       - Uninstall 
 echo ""
 echo -e "  📄 Install log: ${LOG_FILE}"
 echo ""
+
+}
+
+main "$@"
