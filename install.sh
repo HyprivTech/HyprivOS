@@ -47,9 +47,26 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
 fi
 
 CURRENT_PCT=0
+SPINNER_PID=""
+SPIN_CHARS=('|' '/' '-' '\')
+if [ "${TERM:-}" = "linux" ]; then
+  SPIN_COLORS=('1;36' '1;34' '1;35' '1;31' '1;33' '1;32')
+else
+  SPIN_COLORS=(
+    '1;38;5;51'  '1;38;5;45'  '1;38;5;39'  '1;38;5;33'
+    '1;38;5;63'  '1;38;5;99'  '1;38;5;135' '1;38;5;171'
+    '1;38;5;207' '1;38;5;205' '1;38;5;203' '1;38;5;209'
+    '1;38;5;215' '1;38;5;221' '1;38;5;226' '1;38;5;190'
+    '1;38;5;154' '1;38;5;118' '1;38;5;82'  '1;38;5;47'
+    '1;38;5;48'  '1;38;5;49'  '1;38;5;50'
+  )
+fi
+SPIN_STEP=0
+
 draw_bar() {
   local pct=$1
   local label=$2
+  local spin_idx=${3:-$SPIN_STEP}
   local width=32
   local filled=$((pct * width / 100))
   local empty=$((width - filled))
@@ -57,28 +74,72 @@ draw_bar() {
   local i
   for ((i=0; i<filled; i++)); do bar+="█"; done
   for ((i=0; i<empty; i++)); do bar+="░"; done
-  printf "\r\033[2K  \033[1;36m[\033[1;32m%s\033[1;36m]\033[0m \033[1;33m%3d%%\033[0m  %s" "$bar" "$pct" "$label"
+
+  if [ "$pct" -ge 100 ]; then
+    printf "\r\033[2K  \033[1;36m[\033[1;32m%s\033[1;36m]\033[0m \033[1;32m%3d%%\033[0m  \033[1;32m✔\033[0m  %s" "$bar" "$pct" "$label"
+  else
+    local c_idx=$((spin_idx % ${#SPIN_CHARS[@]}))
+    local col_idx=$((spin_idx % ${#SPIN_COLORS[@]}))
+    local sch="${SPIN_CHARS[$c_idx]}"
+    local scol="${SPIN_COLORS[$col_idx]}"
+    printf "\r\033[2K  \033[1;36m[\033[1;32m%s\033[1;36m]\033[0m \033[1;33m%3d%%\033[0m  \033[%sm%s\033[0m  %s" "$bar" "$pct" "$scol" "$sch" "$label"
+  fi
 }
+
+stop_spinner() {
+  if [ -n "${SPINNER_PID:-}" ]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=""
+  fi
+}
+
+start_spinner() {
+  local pct=$1
+  local label=$2
+  stop_spinner
+  if [ -t 1 ]; then
+    (
+      trap 'exit 0' TERM INT
+      local step=0
+      while true; do
+        draw_bar "$pct" "$label" "$step"
+        step=$((step + 1))
+        sleep 0.08
+      done
+    ) &
+    SPINNER_PID=$!
+  fi
+}
+
+trap stop_spinner EXIT INT TERM
 
 progress_bar() {
   local target=$1
   local label=$2
+  stop_spinner
   if [ "$target" -lt "$CURRENT_PCT" ]; then
     target=$CURRENT_PCT
   fi
   if [ -t 1 ]; then
     while [ "$CURRENT_PCT" -lt "$target" ]; do
       CURRENT_PCT=$((CURRENT_PCT + 1))
-      draw_bar "$CURRENT_PCT" "$label"
-      sleep 0.012
+      SPIN_STEP=$((SPIN_STEP + 1))
+      draw_bar "$CURRENT_PCT" "$label" "$SPIN_STEP"
+      sleep 0.015
     done
-    draw_bar "$target" "$label"
+    if [ "$target" -ge 100 ]; then
+      draw_bar 100 "$label" 0
+      printf "\n"
+    else
+      start_spinner "$CURRENT_PCT" "$label"
+    fi
   else
     CURRENT_PCT=$target
-    draw_bar "$target" "$label"
-  fi
-  if [ "$target" -ge 100 ]; then
-    printf "\n"
+    draw_bar "$target" "$label" 0
+    if [ "$target" -ge 100 ]; then
+      printf "\n"
+    fi
   fi
 }
 
@@ -86,6 +147,7 @@ progress_bar 2 "Inspecting OS architecture, RAM & disk..."
 ARCH="$(uname -m)"
 AVAIL_DISK_MB="$(df -Pm / | awk 'NR==2 {print $4}')"
 if [ "${AVAIL_DISK_MB:-0}" -lt 1536 ]; then
+  stop_spinner
   echo ""
   echo -e "${COLOR_RED}Error: At least 1.5 GB free disk space is required.${COLOR_RESET}"
   exit 1
@@ -94,12 +156,14 @@ fi
 progress_bar 14 "Updating apt repositories & installing runtime packages..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >>"$LOG_FILE" 2>&1 || true
+progress_bar 22 "Installing system dependencies & Nginx..."
 apt-get install -y -qq \
   curl wget tar gzip unzip zip openssl sqlite3 \
   nginx certbot python3-certbot-nginx ufw quota \
   openssh-server network-manager iproute2 net-tools ca-certificates \
   xorg openbox xinit x11-xserver-utils unclutter udev dbus-x11 >>"$LOG_FILE" 2>&1 || true
 
+progress_bar 28 "Checking headless/kiosk browser runtime..."
 if ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1; then
   apt-get install -y -qq chromium >>"$LOG_FILE" 2>&1 || apt-get install -y -qq chromium-browser >>"$LOG_FILE" 2>&1 || snap install chromium >>"$LOG_FILE" 2>&1 || true
 fi
@@ -130,6 +194,7 @@ if ! command -v node >/dev/null 2>&1; then
   curl -fsSL https://deb.nodesource.com/setup_20.x 2>>"$LOG_FILE" | bash - >>"$LOG_FILE" 2>&1 || true
   apt-get install -y -qq nodejs >>"$LOG_FILE" 2>&1 || true
 fi
+progress_bar 50 "Installing PM2 process manager..."
 if command -v npm >/dev/null 2>&1 && ! command -v pm2 >/dev/null 2>&1; then
   npm install -g pm2 --silent >>"$LOG_FILE" 2>&1 || true
 fi
@@ -163,6 +228,7 @@ else
   TAR_URL="$(curl -sL "$GITHUB_RELEASE_API" 2>/dev/null | grep -o 'https://[^"]*hyprivos-linux-x86_64\.tar\.gz' | head -n 1 || true)"
   [ -z "$TAR_URL" ] && TAR_URL="${RAW_BASE}/dist/hyprivos-linux-x86_64.tar.gz"
   if ! curl -fsSL -o "${TMP_DL}/hyprivos.tar.gz" "$TAR_URL" >>"$LOG_FILE" 2>&1; then
+    stop_spinner
     echo ""
     echo -e "${COLOR_RED}Error: Could not download HyprivOS release archive from ${TAR_URL}${COLOR_RESET}"
     echo -e "Run inside the repository directory or upload dist/hyprivos-linux-x86_64.tar.gz to GitHub Releases."
@@ -182,7 +248,9 @@ chown -R hyprivos:hyprivos "$DATA_DIR" "$INSTALL_DIR"
 chown root:hyprivos /run/hyprivos
 chmod 750 /run/hyprivos
 
+stop_spinner
 progress_bar 78 "Configuring Admin Username & Password..."
+stop_spinner
 ADMIN_USER="${HYPRIV_ADMIN_USER:-}"
 ADMIN_PASS="${HYPRIV_ADMIN_PASS:-}"
 
