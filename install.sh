@@ -165,11 +165,25 @@ apt-get install -y -qq \
   openssh-server network-manager iproute2 net-tools ca-certificates \
   xorg openbox xinit x11-xserver-utils unclutter udev dbus-x11 </dev/null >>"$LOG_FILE" 2>&1 || true
 
-progress_bar 28 "Checking headless/kiosk browser runtime..."
-if ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1; then
+progress_bar 28 "Installing kiosk browser & configuring X11/SSH access..."
+mkdir -p /etc/X11 /var/lib/hyprivos-kiosk
+cat > /etc/X11/Xwrapper.config <<'XEOF'
+allowed_users=anybody
+needs_root_rights=yes
+XEOF
+
+if ! command -v google-chrome >/dev/null 2>&1 && ! command -v google-chrome-stable >/dev/null 2>&1; then
+  CHROME_DEB="$(mktemp --suffix=.deb)"
+  if curl -fsSL "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" -o "$CHROME_DEB" </dev/null >>"$LOG_FILE" 2>&1; then
+    apt-get install -y -qq "$CHROME_DEB" </dev/null >>"$LOG_FILE" 2>&1 || apt-get install -f -y -qq </dev/null >>"$LOG_FILE" 2>&1 || true
+  fi
+  rm -f "$CHROME_DEB"
+fi
+if ! command -v google-chrome >/dev/null 2>&1 && ! command -v google-chrome-stable >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
   apt-get install -y -qq chromium </dev/null >>"$LOG_FILE" 2>&1 || apt-get install -y -qq chromium-browser </dev/null >>"$LOG_FILE" 2>&1 || snap install chromium </dev/null >>"$LOG_FILE" 2>&1 || true
 fi
 
+systemctl enable --now ssh.socket </dev/null >>"$LOG_FILE" 2>&1 || true
 systemctl enable --now ssh </dev/null >>"$LOG_FILE" 2>&1 || systemctl enable --now sshd </dev/null >>"$LOG_FILE" 2>&1 || true
 systemctl enable --now NetworkManager </dev/null >>"$LOG_FILE" 2>&1 || true
 
@@ -343,7 +357,10 @@ chmod 0755 "${INSTALL_DIR}/mirror-displays.sh"
 cat > "${INSTALL_DIR}/kiosk-launch.sh" <<EOF
 #!/usr/bin/env bash
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
-xset -dpms s off s noblank
+export HOME="/root"
+export XDG_RUNTIME_DIR="/run/user/0"
+mkdir -p "\$XDG_RUNTIME_DIR" /var/lib/hyprivos-kiosk
+xset -dpms s off s noblank || true
 openbox-session &
 sleep 1
 ${INSTALL_DIR}/mirror-displays.sh
@@ -360,10 +377,10 @@ if command -v udevadm >/dev/null 2>&1; then
   ) &
 fi
 unclutter -idle 10 -root &
-BROWSER_BIN="\$(command -v chromium || command -v chromium-browser || command -v google-chrome || echo /snap/bin/chromium)"
+BROWSER_BIN="\$(command -v google-chrome-stable || command -v google-chrome || command -v chromium || command -v chromium-browser || echo /snap/bin/chromium)"
 until curl -sf "http://127.0.0.1:${IPV4_PORT}/api/health" >/dev/null 2>&1; do sleep 1; done
 ${INSTALL_DIR}/mirror-displays.sh
-exec "\$BROWSER_BIN" --no-sandbox --kiosk --window-position=0,0 --start-fullscreen --noerrdialogs --disable-infobars --disable-session-crashed-bubble --app="http://127.0.0.1:${IPV4_PORT}"
+exec "\$BROWSER_BIN" --no-sandbox --user-data-dir=/var/lib/hyprivos-kiosk --disable-dev-shm-usage --disable-gpu-sandbox --kiosk --window-position=0,0 --start-fullscreen --noerrdialogs --disable-infobars --disable-session-crashed-bubble --test-type --app="http://127.0.0.1:${IPV4_PORT}"
 EOF
 chmod 0755 "${INSTALL_DIR}/kiosk-launch.sh"
 
@@ -413,8 +430,8 @@ cat > /etc/systemd/system/hyprivos-kiosk.service <<EOF
 [Unit]
 Description=HyprivOS Fullscreen Desktop Kiosk Session
 Conflicts=getty@tty1.service
-After=network-online.target systemd-user-sessions.service hyprivos.service getty@tty1.service
-Wants=network-online.target hyprivos.service
+After=network-online.target systemd-user-sessions.service hyprivos.service ssh.service getty@tty1.service
+Wants=network-online.target hyprivos.service ssh.service
 
 [Service]
 Type=simple
@@ -473,12 +490,14 @@ case "\${1:-help}" in
     echo "✔ Mirrored connected displays."
     ;;
   enable-kiosk)
+    systemctl disable getty@tty1.service 2>/dev/null || true
     systemctl set-default graphical.target
     systemctl enable --now hyprivos-kiosk.service
     echo "✔ Fullscreen OS UI enabled at boot."
     ;;
   disable-kiosk)
     systemctl disable --now hyprivos-kiosk.service 2>/dev/null || true
+    systemctl enable getty@tty1.service 2>/dev/null || true
     systemctl set-default multi-user.target
     echo "✔ Console TTY restored."
     ;;
@@ -542,12 +561,15 @@ ufw allow 443/tcp comment 'HTTPS' >>"$LOG_FILE" 2>&1 || true
 ufw allow ${IPV4_PORT}/tcp comment 'HyprivOS IPv4 Web' >>"$LOG_FILE" 2>&1 || true
 ufw --force enable </dev/null >>"$LOG_FILE" 2>&1 || true
 
-progress_bar 97 "Starting HyprivOS services..."
-systemctl daemon-reload >>"$LOG_FILE" 2>&1
-systemctl enable hyprivos-agent hyprivos >>"$LOG_FILE" 2>&1
-systemctl set-default graphical.target >>"$LOG_FILE" 2>&1 || true
-systemctl enable hyprivos-kiosk.service >>"$LOG_FILE" 2>&1 || true
-systemctl restart hyprivos-agent hyprivos >>"$LOG_FILE" 2>&1
+progress_bar 97 "Starting HyprivOS, SSH & auto-boot OS UI..."
+systemctl daemon-reload </dev/null >>"$LOG_FILE" 2>&1
+systemctl enable hyprivos-agent hyprivos </dev/null >>"$LOG_FILE" 2>&1
+systemctl enable --now ssh.socket </dev/null >>"$LOG_FILE" 2>&1 || true
+systemctl enable --now ssh </dev/null >>"$LOG_FILE" 2>&1 || systemctl enable --now sshd </dev/null >>"$LOG_FILE" 2>&1 || true
+systemctl set-default graphical.target </dev/null >>"$LOG_FILE" 2>&1 || true
+systemctl disable getty@tty1.service </dev/null >>"$LOG_FILE" 2>&1 || true
+systemctl enable hyprivos-kiosk.service </dev/null >>"$LOG_FILE" 2>&1 || true
+systemctl restart hyprivos-agent hyprivos </dev/null >>"$LOG_FILE" 2>&1
 progress_bar 100 "HyprivOS installation complete!"
 
 WAN_IPV4="$(curl -s -4 --connect-timeout 2 https://api.ipify.org 2>/dev/null || true)"
@@ -585,6 +607,18 @@ echo -e "    ${COLOR_CYAN}sudo hypriv uninstall${COLOR_RESET}       - Uninstall 
 echo ""
 echo -e "  📄 Install log: ${LOG_FILE}"
 echo ""
+
+if [ "${HYPRIV_NO_REBOOT:-0}" != "1" ]; then
+  echo -e "  ${COLOR_YELLOW}HyprivOS OS Desktop will start automatically after reboot.${COLOR_RESET}"
+  for sec in 10 9 8 7 6 5 4 3 2 1; do
+    sch="${SPIN_CHARS[$((sec % ${#SPIN_CHARS[@]}))]}"
+    scol="${SPIN_COLORS[$((sec % ${#SPIN_COLORS[@]}))]}"
+    printf "\r\033[2K  \033[%sm%s\033[0m  Restarting server into HyprivOS Desktop in \033[1;33m%2ds\033[0m... (Ctrl+C to cancel)" "$scol" "$sch" "$sec"
+    sleep 1
+  done
+  printf "\r\033[2K  \033[1;32m✔\033[0m  Restarting server now...\n"
+  systemctl reboot -i --no-block </dev/null >/dev/null 2>&1 || /sbin/reboot </dev/null >/dev/null 2>&1 || true
+fi
 
 }
 
