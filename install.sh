@@ -1,0 +1,513 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# HyprivOS — 1-Line Universal Ubuntu 24.04 Installer
+# Usage:
+#   curl -sL https://raw.githubusercontent.com/<YOUR_GITHUB_USER>/HyprivOS/main/install.sh | sudo bash
+# ==============================================================================
+
+set -euo pipefail
+
+COLOR_RESET="\033[0m"
+COLOR_CYAN="\033[1;36m"
+COLOR_GREEN="\033[1;32m"
+COLOR_YELLOW="\033[1;33m"
+COLOR_BLUE="\033[1;34m"
+COLOR_RED="\033[1;31m"
+COLOR_WHITE="\033[1;37m"
+
+clear 2>/dev/null || true
+echo -e "${COLOR_CYAN}"
+cat << "EOF"
+  ██╗  ██╗██╗   ██╗██████╗ ██████╗ ██╗██╗   ██╗
+  ██║  ██║╚██╗ ██╔╝██╔══██╗██╔══██╗██║██║   ██║
+  ███████║ ╚████╔╝ ██████╔╝██████╔╝██║██║   ██║
+  ██╔══██║  ╚██╔╝  ██╔═══╝ ██╔══██╗██║╚██╗ ██╔╝
+  ██║  ██║   ██║   ██║     ██║  ██║██║ ╚████╔╝
+  ╚═╝  ╚═╝   ╚═╝   ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═══╝  OS
+      Rust-Powered Linux Hosting Operating System
+EOF
+echo -e "${COLOR_RESET}"
+
+INSTALL_DIR="/opt/hyprivos"
+DATA_DIR="/home/hyprivos"
+CONF_DIR="/etc/hyprivos"
+ENV_FILE="${CONF_DIR}/hyprivos.env"
+GITHUB_REPO="${HYPRIV_REPO:-HyprivTech/HyprivOS}"
+GITHUB_RELEASE_API="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
+RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}/main"
+IPV4_PORT="${HYPRIV_PORT:-3456}"
+IPV6_PORT="80"
+LOG_FILE="/tmp/hyprivos-install.log"
+: > "$LOG_FILE"
+
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+  echo -e "${COLOR_RED}Error: Run as root or with sudo:${COLOR_RESET}"
+  echo "  curl -sL ${RAW_BASE}/install.sh | sudo bash"
+  exit 1
+fi
+
+CURRENT_PCT=0
+draw_bar() {
+  local pct=$1
+  local label=$2
+  local width=32
+  local filled=$((pct * width / 100))
+  local empty=$((width - filled))
+  local bar=""
+  local i
+  for ((i=0; i<filled; i++)); do bar+="█"; done
+  for ((i=0; i<empty; i++)); do bar+="░"; done
+  printf "\r\033[2K  \033[1;36m[\033[1;32m%s\033[1;36m]\033[0m \033[1;33m%3d%%\033[0m  %s" "$bar" "$pct" "$label"
+}
+
+progress_bar() {
+  local target=$1
+  local label=$2
+  if [ "$target" -lt "$CURRENT_PCT" ]; then
+    target=$CURRENT_PCT
+  fi
+  if [ -t 1 ]; then
+    while [ "$CURRENT_PCT" -lt "$target" ]; do
+      CURRENT_PCT=$((CURRENT_PCT + 1))
+      draw_bar "$CURRENT_PCT" "$label"
+      sleep 0.012
+    done
+    draw_bar "$target" "$label"
+  else
+    CURRENT_PCT=$target
+    draw_bar "$target" "$label"
+  fi
+  if [ "$target" -ge 100 ]; then
+    printf "\n"
+  fi
+}
+
+progress_bar 2 "Inspecting OS architecture, RAM & disk..."
+ARCH="$(uname -m)"
+AVAIL_DISK_MB="$(df -Pm / | awk 'NR==2 {print $4}')"
+if [ "${AVAIL_DISK_MB:-0}" -lt 1536 ]; then
+  echo ""
+  echo -e "${COLOR_RED}Error: At least 1.5 GB free disk space is required.${COLOR_RESET}"
+  exit 1
+fi
+
+progress_bar 14 "Updating apt repositories & installing runtime packages..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq >>"$LOG_FILE" 2>&1 || true
+apt-get install -y -qq \
+  curl wget tar gzip unzip zip openssl sqlite3 \
+  nginx certbot python3-certbot-nginx ufw quota \
+  openssh-server network-manager iproute2 net-tools ca-certificates \
+  xorg openbox xinit x11-xserver-utils unclutter udev dbus-x11 >>"$LOG_FILE" 2>&1 || true
+
+if ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1; then
+  apt-get install -y -qq chromium >>"$LOG_FILE" 2>&1 || apt-get install -y -qq chromium-browser >>"$LOG_FILE" 2>&1 || snap install chromium >>"$LOG_FILE" 2>&1 || true
+fi
+
+systemctl enable --now ssh >>"$LOG_FILE" 2>&1 || systemctl enable --now sshd >>"$LOG_FILE" 2>&1 || true
+systemctl enable --now NetworkManager >>"$LOG_FILE" 2>&1 || true
+
+progress_bar 32 "Configuring always-online Linux server power & SSH settings..."
+mkdir -p /etc/NetworkManager/conf.d /etc/systemd/logind.conf.d /etc/ssh/sshd_config.d
+cat << 'NMEOF' > /etc/NetworkManager/conf.d/hypriv-always-online.conf
+[connection]
+wifi.powersave = 2
+NMEOF
+
+cat << 'LGEOF' > /etc/systemd/logind.conf.d/hypriv-server.conf
+[Login]
+KillUserProcesses=no
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+IdleAction=ignore
+LGEOF
+systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >>"$LOG_FILE" 2>&1 || true
+systemctl reload systemd-logind >>"$LOG_FILE" 2>&1 || true
+
+progress_bar 45 "Installing Node.js LTS & PM2..."
+if ! command -v node >/dev/null 2>&1; then
+  curl -fsSL https://deb.nodesource.com/setup_20.x 2>>"$LOG_FILE" | bash - >>"$LOG_FILE" 2>&1 || true
+  apt-get install -y -qq nodejs >>"$LOG_FILE" 2>&1 || true
+fi
+if command -v npm >/dev/null 2>&1 && ! command -v pm2 >/dev/null 2>&1; then
+  npm install -g pm2 --silent >>"$LOG_FILE" 2>&1 || true
+fi
+
+progress_bar 55 "Preparing HyprivOS accounts & directory layout..."
+id -u hyprivos >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin hyprivos
+mkdir -p "$INSTALL_DIR/frontend" "$DATA_DIR/users" "$DATA_DIR/backups" "$CONF_DIR" /run/hyprivos
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
+SRC_BUNDLE_DIR=""
+
+if [ -n "$SCRIPT_DIR" ] && [ -x "${SCRIPT_DIR}/HyprivOS" ] && [ -d "${SCRIPT_DIR}/frontend/dist" ]; then
+  SRC_BUNDLE_DIR="$SCRIPT_DIR"
+elif [ -n "$SCRIPT_DIR" ] && [ -x "${SCRIPT_DIR}/target/release/HyprivOS" ] && [ -d "${SCRIPT_DIR}/frontend/dist" ]; then
+  SRC_BUNDLE_DIR="$SCRIPT_DIR"
+fi
+
+progress_bar 68 "Deploying HyprivOS Rust executables & web UI assets..."
+if [ -n "$SRC_BUNDLE_DIR" ]; then
+  if [ -f "${SRC_BUNDLE_DIR}/target/release/HyprivOS" ]; then
+    install -m 0755 "${SRC_BUNDLE_DIR}/target/release/HyprivOS" "${INSTALL_DIR}/hyprivos-core"
+    install -m 0755 "${SRC_BUNDLE_DIR}/target/release/hyprivos-agent" "${INSTALL_DIR}/hyprivos-agent"
+  else
+    install -m 0755 "${SRC_BUNDLE_DIR}/HyprivOS" "${INSTALL_DIR}/hyprivos-core"
+    install -m 0755 "${SRC_BUNDLE_DIR}/hyprivos-agent" "${INSTALL_DIR}/hyprivos-agent"
+  fi
+  rm -rf "${INSTALL_DIR}/frontend/dist"
+  cp -r "${SRC_BUNDLE_DIR}/frontend/dist" "${INSTALL_DIR}/frontend/dist"
+else
+  TMP_DL="$(mktemp -d)"
+  TAR_URL="$(curl -sL "$GITHUB_RELEASE_API" 2>/dev/null | grep -o 'https://[^"]*hyprivos-linux-x86_64\.tar\.gz' | head -n 1 || true)"
+  [ -z "$TAR_URL" ] && TAR_URL="${RAW_BASE}/dist/hyprivos-linux-x86_64.tar.gz"
+  if ! curl -fsSL -o "${TMP_DL}/hyprivos.tar.gz" "$TAR_URL" >>"$LOG_FILE" 2>&1; then
+    echo ""
+    echo -e "${COLOR_RED}Error: Could not download HyprivOS release archive from ${TAR_URL}${COLOR_RESET}"
+    echo -e "Run inside the repository directory or upload dist/hyprivos-linux-x86_64.tar.gz to GitHub Releases."
+    rm -rf "$TMP_DL"
+    exit 1
+  fi
+  tar -xzf "${TMP_DL}/hyprivos.tar.gz" -C "${TMP_DL}" >>"$LOG_FILE" 2>&1
+  install -m 0755 "${TMP_DL}/HyprivOS" "${INSTALL_DIR}/hyprivos-core"
+  install -m 0755 "${TMP_DL}/hyprivos-agent" "${INSTALL_DIR}/hyprivos-agent"
+  rm -rf "${INSTALL_DIR}/frontend/dist"
+  cp -r "${TMP_DL}/frontend/dist" "${INSTALL_DIR}/frontend/dist"
+  [ -d "${TMP_DL}/deployment" ] && cp -rf "${TMP_DL}/deployment" "${INSTALL_DIR}/"
+  rm -rf "$TMP_DL"
+fi
+
+chown -R hyprivos:hyprivos "$DATA_DIR" "$INSTALL_DIR"
+chown root:hyprivos /run/hyprivos
+chmod 750 /run/hyprivos
+
+progress_bar 78 "Configuring Admin Username & Password..."
+ADMIN_USER="${HYPRIV_ADMIN_USER:-}"
+ADMIN_PASS="${HYPRIV_ADMIN_PASS:-}"
+
+if [ -z "$ADMIN_USER" ] || [ -z "$ADMIN_PASS" ]; then
+  if [ -r /dev/tty ]; then
+    echo ""
+    echo -e "${COLOR_CYAN}--- Super Administrator Setup (Press Enter for defaults) ---${COLOR_RESET}"
+    if [ -z "$ADMIN_USER" ]; then
+      read -r -p "  Enter Admin Username [admin]: " INPUT_USER </dev/tty
+      ADMIN_USER="${INPUT_USER:-admin}"
+    fi
+    while true; do
+      read -r -s -p "  Enter Admin Password [admin@123]: " INPUT_PASS </dev/tty
+      echo ""
+      if [ -z "$INPUT_PASS" ]; then
+        ADMIN_PASS="admin@123"
+        break
+      elif [ ${#INPUT_PASS} -lt 8 ]; then
+        echo -e "  ${COLOR_RED}Password must be at least 8 characters (or press Enter for default admin@123).${COLOR_RESET}"
+      else
+        ADMIN_PASS="$INPUT_PASS"
+        break
+      fi
+    done
+  else
+    ADMIN_USER="${ADMIN_USER:-admin}"
+    ADMIN_PASS="${ADMIN_PASS:-admin@123}"
+  fi
+fi
+
+ENC_KEY=""
+if [ -f "$ENV_FILE" ]; then
+  ENC_KEY="$(grep '^HYPRIVOS_ENCRYPTION_KEY=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+fi
+[ -z "$ENC_KEY" ] && ENC_KEY="$(openssl rand -hex 32)"
+
+cat > "$ENV_FILE" <<EOF
+HYPRIVOS_BIND_ADDRESS=0.0.0.0:${IPV4_PORT}
+HYPRIVOS_DATABASE_URL=sqlite://${DATA_DIR}/hyprivos.db?mode=rwc
+HYPRIVOS_DATA_ROOT=${DATA_DIR}/users
+HYPRIVOS_FRONTEND_DIR=${INSTALL_DIR}/frontend/dist
+HYPRIVOS_AGENT_SOCKET=/run/hyprivos/agent.sock
+HYPRIVOS_ENCRYPTION_KEY=${ENC_KEY}
+HYPRIVOS_ADMIN_USERNAME=${ADMIN_USER}
+HYPRIVOS_COOKIE_SECURE=false
+EOF
+chmod 0640 "$ENV_FILE"
+chown root:hyprivos "$ENV_FILE"
+
+set -a
+source "$ENV_FILE"
+set +a
+"${INSTALL_DIR}/hyprivos-core" set-admin "$ADMIN_USER" "$ADMIN_PASS" >>"$LOG_FILE" 2>&1
+chown hyprivos:hyprivos "${DATA_DIR}/hyprivos.db"* 2>/dev/null || true
+
+progress_bar 86 "Configuring automatic display mirroring, systemd & OS Kiosk boot..."
+cat > "${INSTALL_DIR}/mirror-displays.sh" <<'EOF'
+#!/usr/bin/env bash
+export DISPLAY="${DISPLAY:-:0}"
+command -v xrandr >/dev/null 2>&1 || exit 0
+CONNECTED="$(xrandr --query | awk '/ connected/{print $1}')"
+[ -z "$CONNECTED" ] && exit 0
+PRIMARY=""
+for out in $CONNECTED; do
+  case "$out" in eDP*|LVDS*|DSI*) PRIMARY="$out"; break ;; esac
+done
+[ -z "$PRIMARY" ] && PRIMARY="$(echo "$CONNECTED" | head -n1)"
+xrandr --output "$PRIMARY" --auto --primary >/dev/null 2>&1 || true
+PRIMARY_RES="$(xrandr --query | awk -v p="$PRIMARY" '$1==p {getline; while ($0 ~ /^[ \t]+/) { if ($0 ~ /\*/) { print $1; exit } if (getline <= 0) break }}')"
+[ -z "$PRIMARY_RES" ] && PRIMARY_RES="$(xrandr --query | awk -v p="$PRIMARY" '$1==p {getline; print $1; exit}')"
+for out in $CONNECTED; do
+  if [ "$out" != "$PRIMARY" ]; then
+    if [ -n "$PRIMARY_RES" ]; then
+      xrandr --output "$out" --auto --same-as "$PRIMARY" --scale-from "$PRIMARY_RES" >/dev/null 2>&1 \
+        || xrandr --output "$out" --auto --same-as "$PRIMARY" >/dev/null 2>&1 || true
+    else
+      xrandr --output "$out" --auto --same-as "$PRIMARY" >/dev/null 2>&1 || true
+    fi
+  fi
+done
+EOF
+chmod 0755 "${INSTALL_DIR}/mirror-displays.sh"
+
+cat > "${INSTALL_DIR}/kiosk-launch.sh" <<EOF
+#!/usr/bin/env bash
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+xset -dpms s off s noblank
+openbox-session &
+sleep 1
+${INSTALL_DIR}/mirror-displays.sh
+if command -v udevadm >/dev/null 2>&1; then
+  (
+    udevadm monitor --udev --subsystem-match=drm 2>/dev/null | while read -r line; do
+      case "\$line" in
+        *change*|*add*)
+          sleep 1
+          ${INSTALL_DIR}/mirror-displays.sh
+          ;;
+      esac
+    done
+  ) &
+fi
+unclutter -idle 10 -root &
+BROWSER_BIN="\$(command -v chromium || command -v chromium-browser || command -v google-chrome || echo /snap/bin/chromium)"
+until curl -sf "http://127.0.0.1:${IPV4_PORT}/api/health" >/dev/null 2>&1; do sleep 1; done
+${INSTALL_DIR}/mirror-displays.sh
+exec "\$BROWSER_BIN" --no-sandbox --kiosk --window-position=0,0 --start-fullscreen --noerrdialogs --disable-infobars --disable-session-crashed-bubble --app="http://127.0.0.1:${IPV4_PORT}"
+EOF
+chmod 0755 "${INSTALL_DIR}/kiosk-launch.sh"
+
+# Write SystemD services
+cat > /etc/systemd/system/hyprivos-agent.service <<EOF
+[Unit]
+Description=HyprivOS Privileged System Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=HYPRIVOS_AGENT_SOCKET=/run/hyprivos/agent.sock
+Environment=HYPRIVOS_DATA_ROOT=${DATA_DIR}/users
+ExecStart=${INSTALL_DIR}/hyprivos-agent
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/hyprivos.service <<EOF
+[Unit]
+Description=HyprivOS Core Platform (IPv4 :${IPV4_PORT})
+After=network-online.target hyprivos-agent.service
+Requires=hyprivos-agent.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=${INSTALL_DIR}
+EnvironmentFile=${ENV_FILE}
+ExecStart=${INSTALL_DIR}/hyprivos-core
+Restart=always
+RestartSec=3
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/hyprivos-kiosk.service <<EOF
+[Unit]
+Description=HyprivOS Fullscreen Desktop Kiosk Session
+Conflicts=getty@tty1.service
+After=network-online.target systemd-user-sessions.service hyprivos.service getty@tty1.service
+Wants=network-online.target hyprivos.service
+
+[Service]
+Type=simple
+User=root
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/bin/xinit ${INSTALL_DIR}/kiosk-launch.sh -- :0 -nolisten tcp vt1
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target
+EOF
+
+# Install `hypriv` CLI command
+cat > /usr/local/bin/hypriv <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+ENV_FILE="${ENV_FILE}"
+[ -f "\$ENV_FILE" ] && { set -a; source "\$ENV_FILE"; set +a; }
+
+case "\${1:-help}" in
+  status)
+    systemctl status hyprivos hyprivos-agent hyprivos-kiosk --no-pager
+    ;;
+  start)
+    systemctl start hyprivos-agent hyprivos
+    echo "HyprivOS started."
+    ;;
+  stop)
+    systemctl stop hyprivos hyprivos-agent
+    echo "HyprivOS stopped."
+    ;;
+  restart)
+    systemctl restart hyprivos-agent hyprivos
+    echo "HyprivOS restarted."
+    ;;
+  logs)
+    journalctl -u hyprivos -u hyprivos-agent -f
+    ;;
+  reset-password)
+    read -r -s -p "Enter New Admin Password (min 8 chars): " NEW_PW
+    echo ""
+    if [ \${#NEW_PW} -lt 8 ]; then
+      echo "Error: Password must be at least 8 characters."
+      exit 1
+    fi
+    ${INSTALL_DIR}/hyprivos-core reset-password "\$NEW_PW"
+    systemctl restart hyprivos
+    echo "✔ Admin password reset complete."
+    ;;
+  mirror-displays)
+    ${INSTALL_DIR}/mirror-displays.sh
+    echo "✔ Mirrored connected displays."
+    ;;
+  enable-kiosk)
+    systemctl set-default graphical.target
+    systemctl enable --now hyprivos-kiosk.service
+    echo "✔ Fullscreen OS UI enabled at boot."
+    ;;
+  disable-kiosk)
+    systemctl disable --now hyprivos-kiosk.service 2>/dev/null || true
+    systemctl set-default multi-user.target
+    echo "✔ Console TTY restored."
+    ;;
+  uninstall)
+    echo "Uninstalling HyprivOS..."
+    systemctl stop hyprivos-kiosk hyprivos hyprivos-agent 2>/dev/null || true
+    systemctl disable hyprivos-kiosk hyprivos hyprivos-agent 2>/dev/null || true
+    rm -f /etc/systemd/system/hyprivos*.service
+    rm -f /etc/nginx/sites-enabled/hyprivos.conf /etc/nginx/sites-available/hyprivos.conf
+    systemctl set-default multi-user.target 2>/dev/null || true
+    systemctl daemon-reload
+    rm -rf "${INSTALL_DIR}" "${CONF_DIR}"
+    rm -f /usr/local/bin/hypriv /usr/bin/hypriv
+    systemctl reload nginx 2>/dev/null || true
+    echo "✔ HyprivOS binaries & services removed (customer data preserved under ${DATA_DIR})."
+    ;;
+  *)
+    echo "HyprivOS CLI Management"
+    echo "  sudo hypriv status          - Check core, agent & UI kiosk status"
+    echo "  sudo hypriv start|stop|restart"
+    echo "  sudo hypriv logs            - Live system journal logs"
+    echo "  sudo hypriv reset-password  - Reset Super Admin password"
+    echo "  sudo hypriv mirror-displays - Duplicate output across all monitors"
+    echo "  sudo hypriv enable-kiosk    - Auto-boot into HyprivOS UI on console"
+    echo "  sudo hypriv disable-kiosk   - Restore Linux console login"
+    echo "  sudo hypriv uninstall       - Uninstall HyprivOS cleanly"
+    ;;
+esac
+EOF
+chmod 0755 /usr/local/bin/hypriv
+ln -sf /usr/local/bin/hypriv /usr/bin/hypriv 2>/dev/null || true
+
+progress_bar 93 "Configuring IPv6 Port 80 Nginx proxy & UFW firewall rules..."
+cat > /etc/nginx/sites-available/hyprivos.conf <<EOF
+server {
+    listen [::]:${IPV6_PORT} default_server ipv6only=on;
+    server_name _;
+
+    client_max_body_size 256M;
+
+    location / {
+        proxy_pass http://127.0.0.1:${IPV4_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 3600s;
+    }
+}
+EOF
+rm -f /etc/nginx/sites-enabled/default
+ln -sf /etc/nginx/sites-available/hyprivos.conf /etc/nginx/sites-enabled/hyprivos.conf
+nginx -t >>"$LOG_FILE" 2>&1 && systemctl reload nginx >>"$LOG_FILE" 2>&1 || true
+
+ufw allow 22/tcp comment 'SSH' >>"$LOG_FILE" 2>&1 || true
+ufw allow ${IPV6_PORT}/tcp comment 'HyprivOS IPv6 Web' >>"$LOG_FILE" 2>&1 || true
+ufw allow 443/tcp comment 'HTTPS' >>"$LOG_FILE" 2>&1 || true
+ufw allow ${IPV4_PORT}/tcp comment 'HyprivOS IPv4 Web' >>"$LOG_FILE" 2>&1 || true
+ufw --force enable >>"$LOG_FILE" 2>&1 || true
+
+progress_bar 97 "Starting HyprivOS services..."
+systemctl daemon-reload >>"$LOG_FILE" 2>&1
+systemctl enable hyprivos-agent hyprivos >>"$LOG_FILE" 2>&1
+systemctl set-default graphical.target >>"$LOG_FILE" 2>&1 || true
+systemctl enable hyprivos-kiosk.service >>"$LOG_FILE" 2>&1 || true
+systemctl restart hyprivos-agent hyprivos >>"$LOG_FILE" 2>&1
+progress_bar 100 "HyprivOS installation complete!"
+
+WAN_IPV4="$(curl -s -4 --connect-timeout 2 https://api.ipify.org 2>/dev/null || true)"
+LAN_IPV4="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
+SHOW_IPV4="${WAN_IPV4:-${LAN_IPV4:-YOUR_SERVER_IPV4}}"
+WAN_IPV6="$(curl -s -6 --connect-timeout 2 https://api64.ipify.org 2>/dev/null || ip -6 addr show scope global 2>/dev/null | awk '/inet6/ && !/temporary/ {split($2,a,"/"); print a[1]; exit}' || true)"
+
+echo ""
+echo -e "${COLOR_CYAN}================================================================${COLOR_RESET}"
+echo -e "${COLOR_GREEN}  ✔ HyprivOS Successfully Installed & Running!${COLOR_RESET}"
+echo -e "${COLOR_CYAN}================================================================${COLOR_RESET}"
+echo ""
+echo -e "  ${COLOR_WHITE}Access URLs:${COLOR_RESET}"
+echo -e "    IPv4 Login URL (Port ${IPV4_PORT}): ${COLOR_YELLOW}http://${SHOW_IPV4}:${IPV4_PORT}${COLOR_RESET}"
+if [ -n "$WAN_IPV6" ]; then
+  echo -e "    IPv6 Login URL (Port ${IPV6_PORT}):   ${COLOR_YELLOW}http://[${WAN_IPV6}]${COLOR_RESET}"
+else
+  echo -e "    IPv6 Login URL (Port ${IPV6_PORT}):   ${COLOR_YELLOW}http://[<YOUR_SERVER_IPV6>]${COLOR_RESET}"
+fi
+if [ -n "$LAN_IPV4" ] && [ "$LAN_IPV4" != "$SHOW_IPV4" ]; then
+  echo -e "    LAN URL:                    ${COLOR_BLUE}http://${LAN_IPV4}:${IPV4_PORT}${COLOR_RESET}"
+fi
+echo ""
+echo -e "  ${COLOR_WHITE}Administrator Credentials:${COLOR_RESET}"
+echo -e "    Username:  ${COLOR_GREEN}${ADMIN_USER}${COLOR_RESET}"
+echo -e "    Password:  ${COLOR_GREEN}${ADMIN_PASS}${COLOR_RESET}"
+echo ""
+echo -e "  ${COLOR_WHITE}Essential Management Commands:${COLOR_RESET}"
+echo -e "    ${COLOR_CYAN}sudo hypriv status${COLOR_RESET}          - Check service status"
+echo -e "    ${COLOR_CYAN}sudo hypriv restart${COLOR_RESET}         - Restart HyprivOS & agent"
+echo -e "    ${COLOR_CYAN}sudo hypriv reset-password${COLOR_RESET}  - Reset Super Admin password"
+echo -e "    ${COLOR_CYAN}sudo hypriv logs${COLOR_RESET}            - View live system logs"
+echo -e "    ${COLOR_CYAN}sudo hypriv disable-kiosk${COLOR_RESET}   - Restore console terminal login"
+echo -e "    ${COLOR_CYAN}sudo hypriv uninstall${COLOR_RESET}       - Uninstall HyprivOS cleanly"
+echo ""
+echo -e "  📄 Install log: ${LOG_FILE}"
+echo ""

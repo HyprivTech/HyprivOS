@@ -1,0 +1,17 @@
+[Unit]
+Description=HyprivOS Privileged Linux Agent
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=HYPRIVOS_AGENT_SOCKET=/run/hyprivos/agent.sock
+ExecStart=/opt/hyprivos/hyprivos-agent
+Restart=always
+RestartSec=3
+RuntimeDirectory=hyprivos
+RuntimeDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
